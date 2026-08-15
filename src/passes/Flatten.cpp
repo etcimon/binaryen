@@ -17,6 +17,12 @@
 //
 // Flattens code into "Flat IR" form. See ir/flat.h.
 //
+// try_table (new wasm-eh) is handled: the body is flattened like Try, a
+// concrete result is spilled to a local, and catch dest blocks keep their
+// result types so the implicit catch branch stays well-typed. BrOn is still
+// unsupported. This is the svelte-d / etcimon fork increment so LDC 1.43
+// try_table modules can run --asyncify.
+//
 // TODO: handle non-nullability. for example:
 //
 //      (module
@@ -36,6 +42,8 @@
 // The tuple has a non-nullable type, and so it cannot currently be set to a
 // local, but in principle there's no reason it couldn't be. For now, error on
 // this.
+
+#include <unordered_set>
 
 #include <ir/branch-utils.h>
 #include <ir/effects.h>
@@ -78,12 +86,43 @@ struct Flatten
     return std::make_unique<Flatten>();
   }
 
+  // Collect try_table catch dests first so dest blocks that appear *before*
+  // the try_table in walk order still keep their result types.
+  void doWalkFunction(Function* func) {
+    tryTableCatchDests.clear();
+    struct CollectDests : public PostWalker<CollectDests> {
+      std::unordered_set<Name>* dests = nullptr;
+      Module* wasm = nullptr;
+      void visitTryTable(TryTable* curr) {
+        curr->finalize(std::nullopt, wasm);
+        for (auto dest : curr->catchDests) {
+          if (dest.is()) {
+            dests->insert(dest);
+          }
+        }
+      }
+    };
+    CollectDests collect;
+    collect.dests = &tryTableCatchDests;
+    collect.wasm = getModule();
+    if (func->body) {
+      collect.walk(func->body);
+    }
+    Super::doWalkFunction(func);
+  }
+
   // For each expression, a bunch of expressions that should execute right
   // before it
   std::unordered_map<Expression*, std::vector<Expression*>> preludes;
 
   // Break values are sent through a temp local
   std::unordered_map<Name, Index> breakTemps;
+
+  // Labels that try_table catch clauses branch to. Those dests still receive
+  // the implicit catch payload (tag params and/or exnref), so Flatten must
+  // not strip their result type the way it does for ordinary blocks. See
+  // visitExpression's TryTable / Block arms.
+  std::unordered_set<Name> tryTableCatchDests;
 
   void visitExpression(Expression* curr) {
     std::vector<Expression*> ourPreludes;
@@ -116,30 +155,38 @@ struct Flatten
           newList.push_back(item);
         }
         block->list.swap(newList);
-        // remove a block return value
-        auto type = block->type;
-        if (type.isConcrete()) {
-          // if there is a temp index for breaking to the block, use that
-          Index temp;
-          auto iter = breakTemps.find(block->name);
-          if (iter != breakTemps.end()) {
-            temp = iter->second;
-          } else {
-            temp = builder.addVar(getFunction(), type);
+        // try_table catch dests still receive the implicit catch payload as
+        // the block's result. Stripping that type would make the catch
+        // branch ill-typed. Keep the dest as a valued block (Flat IR
+        // exception for wasm-eh); children are still flattened.
+        if (block->name.is() && tryTableCatchDests.count(block->name)) {
+          block->finalize();
+        } else {
+          // remove a block return value
+          auto type = block->type;
+          if (type.isConcrete()) {
+            // if there is a temp index for breaking to the block, use that
+            Index temp;
+            auto iter = breakTemps.find(block->name);
+            if (iter != breakTemps.end()) {
+              temp = iter->second;
+            } else {
+              temp = builder.addVar(getFunction(), type);
+            }
+            auto*& last = block->list.back();
+            if (last->type.isConcrete()) {
+              last = builder.makeLocalSet(temp, last);
+            }
+            block->finalize(Type::none);
+            // and we leave just a get of the value
+            auto* rep = builder.makeLocalGet(temp, type);
+            replaceCurrent(rep);
+            // the whole block is now a prelude
+            ourPreludes.push_back(block);
           }
-          auto*& last = block->list.back();
-          if (last->type.isConcrete()) {
-            last = builder.makeLocalSet(temp, last);
-          }
+          // the block now has no return value, and may have become unreachable
           block->finalize(Type::none);
-          // and we leave just a get of the value
-          auto* rep = builder.makeLocalGet(temp, type);
-          replaceCurrent(rep);
-          // the whole block is now a prelude
-          ourPreludes.push_back(block);
         }
-        // the block now has no return value, and may have become unreachable
-        block->finalize(Type::none);
 
       } else if (auto* iff = curr->dynCast<If>()) {
         // condition preludes go before the entire if
@@ -225,6 +272,32 @@ struct Flatten
             originalCatchBodies[i], tryy->catchBodies[i]);
         }
         tryy->finalize();
+        replaceCurrent(rep);
+
+      } else if (auto* tryTable = curr->dynCast<TryTable>()) {
+        // New EH: catch dests are labels, not nested catch bodies. Flatten
+        // the body like Try, spill a concrete try_table result, and remember
+        // dests so their result types stay (the implicit catch branch still
+        // sends tag params / exnref).
+        tryTable->finalize(std::nullopt, getModule());
+        for (auto dest : tryTable->catchDests) {
+          if (dest.is()) {
+            tryTableCatchDests.insert(dest);
+          }
+        }
+        Expression* rep = tryTable;
+        auto* originalBody = tryTable->body;
+        auto type = tryTable->type;
+        if (type.isConcrete()) {
+          Index temp = builder.addVar(getFunction(), type);
+          if (tryTable->body->type.isConcrete()) {
+            tryTable->body = builder.makeLocalSet(temp, tryTable->body);
+          }
+          rep = builder.makeLocalGet(temp, type);
+          ourPreludes.push_back(tryTable);
+        }
+        tryTable->body = getPreludesWithExpression(originalBody, tryTable->body);
+        tryTable->finalize(std::nullopt, getModule());
         replaceCurrent(rep);
 
       } else {
@@ -333,7 +406,7 @@ struct Flatten
       }
     }
 
-    if (curr->is<BrOn>() || curr->is<TryTable>()) {
+    if (curr->is<BrOn>()) {
       Fatal() << "Unsupported instruction for Flatten: "
               << getExpressionName(curr);
     }
