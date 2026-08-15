@@ -1174,6 +1174,43 @@ private:
         results.pop_back();
         results.push_back(try_);
         continue;
+      } else if (auto* drop = curr->dynCast<Drop>()) {
+        // Flattened try_table catch dests stay valued blocks; the parent is
+        // often a drop / local.set of that block.
+        if (item.phase == Work::Scan) {
+          work.push_back(Work{curr, Work::Finish});
+          work.push_back(Work{drop->value, Work::Scan});
+          continue;
+        }
+        drop->value = results.back();
+        results.pop_back();
+        drop->finalize();
+        results.push_back(drop);
+        continue;
+      } else if (auto* set = curr->dynCast<LocalSet>()) {
+        if (item.phase == Work::Scan) {
+          work.push_back(Work{curr, Work::Finish});
+          work.push_back(Work{set->value, Work::Scan});
+          continue;
+        }
+        set->value = results.back();
+        results.pop_back();
+        set->finalize();
+        results.push_back(set);
+        continue;
+      } else if (auto* tryTable = curr->dynCast<TryTable>()) {
+        // New EH: catch dests are labels, not nested bodies. Instrument the
+        // try body only (same assumption as Try: no pause/resume on the
+        // catch dest). svelte-d / etcimon Flatten try_table increment.
+        if (item.phase == Work::Scan) {
+          work.push_back(Work{curr, Work::Finish});
+          work.push_back(Work{tryTable->body, Work::Scan});
+          continue;
+        }
+        tryTable->body = results.back();
+        results.pop_back();
+        results.push_back(tryTable);
+        continue;
       }
       // We must handle all control flow above, and all things that can change
       // the state, so there should be nothing that can reach here - add it

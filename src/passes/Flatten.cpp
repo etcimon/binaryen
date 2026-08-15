@@ -415,7 +415,15 @@ struct Flatten
     curr = getCurrent(); // we may have replaced it
     // we have changed children
     ReFinalizeNode().visit(curr);
-    if (curr->type == Type::unreachable) {
+    // Do not spill a try_table catch dest into local.set(block). Asyncify
+    // cannot walk a local.set of control flow, and the dest must stay a
+    // labeled block so the implicit catch branch remains valid.
+    auto* destBlock = curr->dynCast<Block>();
+    bool keepCatchDest = destBlock && destBlock->name.is() &&
+                         tryTableCatchDests.count(destBlock->name);
+    if (keepCatchDest) {
+      // fall through to prelude migration
+    } else if (curr->type == Type::unreachable) {
       ourPreludes.push_back(curr);
       replaceCurrent(builder.makeUnreachable());
     } else if (curr->type.isConcrete()) {

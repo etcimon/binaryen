@@ -1,7 +1,7 @@
 ;; Flatten must parse try_table and not UNREACHABLE / Fatal.
 ;; Catch dest blocks keep their result types so the implicit catch branch
 ;; stays well-typed (LDC 1.43 wasm-eh).
-;; RUN: wasm-opt %s --enable-exception-handling --flatten -S -o - | filecheck %s
+;; RUN: wasm-opt %s -all --flatten -S -o - | filecheck %s
 
 (module
   (tag $e-i32 (param i32))
