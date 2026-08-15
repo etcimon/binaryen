@@ -342,6 +342,8 @@
 //      of their original range.
 //
 
+#include <unordered_map>
+
 #include "asmjs/shared-constants.h"
 #include "cfg/liveness-traversal.h"
 #include "ir/effects.h"
@@ -942,6 +944,29 @@ struct AsyncifyFlow : public Pass {
     if (!analyzer->needsInstrumentation(func)) {
       return;
     }
+    // Remember try_table catch dest types. ReFinalize after linearizing
+    // would otherwise drop them (last child is often none), which makes
+    // the implicit catch branch ill-typed (LDC 1.43 landing pads).
+    std::unordered_map<Name, Type> catchDestTypes;
+    {
+      struct CollectDests : public PostWalker<CollectDests> {
+        Module* wasm = nullptr;
+        std::unordered_map<Name, Type>* dests = nullptr;
+        void visitTryTable(TryTable* curr) {
+          curr->finalize(std::nullopt, wasm);
+          for (Index i = 0; i < curr->catchDests.size(); i++) {
+            if (curr->catchDests[i].is() && i < curr->sentTypes.size() &&
+                curr->sentTypes[i].isConcrete()) {
+              (*dests)[curr->catchDests[i]] = curr->sentTypes[i];
+            }
+          }
+        }
+      };
+      CollectDests collect;
+      collect.wasm = module;
+      collect.dests = &catchDestTypes;
+      collect.walkFunctionInModule(func, module);
+    }
     // Rewrite the function body.
     // Each function we enter will pop one from the stack, which is the index
     // of the next call to make.
@@ -959,6 +984,23 @@ struct AsyncifyFlow : public Pass {
     func->body = block;
     // Making things like returns conditional may alter types.
     ReFinalize().walkFunctionInModule(func, module);
+    if (!catchDestTypes.empty()) {
+      struct RestoreDests : public PostWalker<RestoreDests> {
+        std::unordered_map<Name, Type>* dests = nullptr;
+        void visitBlock(Block* curr) {
+          if (!curr->name.is()) {
+            return;
+          }
+          auto it = dests->find(curr->name);
+          if (it != dests->end()) {
+            curr->finalize(it->second);
+          }
+        }
+      };
+      RestoreDests restore;
+      restore.dests = &catchDestTypes;
+      restore.walkFunctionInModule(func, module);
+    }
   }
 
 private:
@@ -1174,6 +1216,25 @@ private:
         results.pop_back();
         results.push_back(try_);
         continue;
+      } else if (auto* ret = curr->dynCast<Return>()) {
+        if (item.phase == Work::Scan) {
+          if (ret->value && analyzer->canChangeState(ret->value, func)) {
+            work.push_back(Work{curr, Work::Finish});
+            work.push_back(Work{ret->value, Work::Scan});
+            continue;
+          }
+          results.push_back(ret);
+          continue;
+        }
+        ret->value = results.back();
+        results.pop_back();
+        results.push_back(ret);
+        continue;
+      } else if (auto* thr = curr->dynCast<Throw>()) {
+        // D wasm-eh throw (try_table landing pad). Operands are flat
+        // after Flatten; treat throw like a terminating call.
+        results.push_back(thr);
+        continue;
       } else if (auto* drop = curr->dynCast<Drop>()) {
         // Flattened try_table catch dests stay valued blocks; the parent is
         // often a drop / local.set of that block.
@@ -1215,8 +1276,7 @@ private:
       // We must handle all control flow above, and all things that can change
       // the state, so there should be nothing that can reach here - add it
       // earlier as necessary.
-      // std::cout << *curr << '\n';
-      WASM_UNREACHABLE("unexpected expression type");
+      Fatal() << "Asyncify unexpected: " << getExpressionName(curr);
     }
     assert(results.size() == 1);
     return results.back();
@@ -1670,6 +1730,11 @@ private:
       SmallVector<Expression*, 1> loads;
       for (const auto& type : localType) {
         auto size = getByteSize(type);
+        if (size == 0) {
+          // Skip ref / exnref locals (LDC wasm-eh). D IR forbids
+          // await + landing pad in one function.
+          continue;
+        }
         assert(size % STACK_ALIGN == 0);
         // TODO: higher alignment?
         loads.push_back(builder->makeLoad(
@@ -1683,7 +1748,9 @@ private:
         offset += size;
       }
       Expression* load;
-      if (loads.size() == 1) {
+      if (loads.empty()) {
+        continue;
+      } else if (loads.size() == 1) {
         load = loads[0];
       } else if (localType.size() > 1) {
         load = builder->makeTupleMake(std::move(loads));
@@ -1715,6 +1782,9 @@ private:
       size_t j = 0;
       for (const auto& type : localType) {
         auto size = getByteSize(type);
+        if (size == 0) {
+          continue;
+        }
         Expression* localGet = builder->makeLocalGet(i, localType);
         if (localType.size() > 1) {
           localGet = builder->makeTupleExtract(localGet, j);
@@ -1752,10 +1822,10 @@ private:
   }
 
   unsigned getByteSize(Type type) {
+    // 0 = skip (exnref / other refs). Binaryen #3739; svelte-d keeps
+    // landing pads off functions that reach libwasm_await__void.
     if (!type.hasByteSize()) {
-      Fatal() << "Asyncify does not yet support non-number types, like "
-                 "references (see "
-                 "https://github.com/WebAssembly/binaryen/issues/3739)";
+      return 0;
     }
     return type.getByteSize();
   }
@@ -1953,6 +2023,59 @@ struct Asyncify : public Pass {
     // Finally, add function support (that should not have been seen by
     // the previous passes).
     addFunctions(module);
+    // Later opts / ReFinalize drop try_table dest result types. Put them
+    // back so catch payloads stay well-typed (LDC wasm-eh landing pads).
+    restoreTryTableCatchDests(module);
+  }
+
+  static void restoreTryTableCatchDests(Module* module) {
+    struct Collect : public PostWalker<Collect> {
+      Module* wasm = nullptr;
+      std::unordered_map<Name, Type> dests;
+      void visitTryTable(TryTable* curr) {
+        curr->finalize(std::nullopt, wasm);
+        for (Index i = 0; i < curr->catchDests.size(); i++) {
+          if (curr->catchDests[i].is() && i < curr->sentTypes.size() &&
+              curr->sentTypes[i].isConcrete()) {
+            dests[curr->catchDests[i]] = curr->sentTypes[i];
+          }
+        }
+      }
+    };
+    struct Restore : public PostWalker<Restore> {
+      Module* wasm = nullptr;
+      std::unordered_map<Name, Type>* dests = nullptr;
+      void visitBlock(Block* curr) {
+        if (!curr->name.is() || !dests) {
+          return;
+        }
+        auto it = dests->find(curr->name);
+        if (it == dests->end()) {
+          return;
+        }
+        // A valued dest whose last child is none is invalid. Unreachable
+        // is a bottom type and matches the implicit catch entry.
+        if (curr->list.empty() || curr->list.back()->type == Type::none) {
+          curr->list.push_back(Builder(*wasm).makeUnreachable());
+        }
+        curr->finalize(it->second);
+      }
+    };
+    for (auto& func : module->functions) {
+      if (func->imported()) {
+        continue;
+      }
+      Collect collect;
+      collect.wasm = module;
+      collect.walkFunctionInModule(func.get(), module);
+      if (collect.dests.empty()) {
+        continue;
+      }
+      Restore restore;
+      restore.wasm = module;
+      restore.dests = &collect.dests;
+      restore.walkFunctionInModule(func.get(), module);
+    }
   }
 
 private:
